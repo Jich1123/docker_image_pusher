@@ -21,19 +21,20 @@ jobs:
 
     steps:
       - name: Check disk space before cleanup
+        shell: bash
         run: |
           echo "=== Disk space before cleanup ==="
           df -hT
           df -ih
 
-      # 为 Docker 镜像腾出空间。
-      # 注意：/home/runner 的 Runner 日志使用根分区，所以必须保留足够根分区空间。
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 12288
-          temp-reserve-mb: 1024
-          swap-size-mb: 128
+          # Runner 日志位于 /home/runner，属于根分区。
+          # 必须留足空间，否则会出现 Worker_*.log: No space left on device。
+          root-reserve-mb: '16384'
+          temp-reserve-mb: '1024'
+          swap-size-mb: '128'
 
           remove-dotnet: 'true'
           remove-haskell: 'true'
@@ -41,15 +42,18 @@ jobs:
           remove-codeql: 'true'
           remove-docker-images: 'true'
 
-          # Docker 数据写入扩容后的独立挂载盘。
+          # 将 Docker 镜像层存储到扩容后的 LVM 卷。
           build-mount-path: '/var/lib/docker/'
 
       - name: Restart Docker
-        run: sudo service docker restart
+        shell: bash
+        run: |
+          sudo service docker restart
 
-      # 如果这一步失败，不要继续拉取镜像。
-      # 否则 Docker 会往根分区写入，最终再次出现 No space left on device。
+      # 这一步会阻止错误配置继续执行。
+      # 若 /var/lib/docker 未独立挂载，Docker 会占满根分区。
       - name: Verify Docker disk mount
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -61,7 +65,7 @@ jobs:
           findmnt -T /var/lib/docker
 
           if ! mountpoint -q /var/lib/docker; then
-            echo "::error::/var/lib/docker 不是独立挂载点，停止执行以防根分区写满。"
+            echo "::error::/var/lib/docker 不是独立挂载点，停止执行。"
             exit 1
           fi
 
@@ -71,71 +75,82 @@ jobs:
 
           root_available_kb="$(df --output=avail / | tail -n 1 | tr -d ' ')"
 
-          if [ "$root_available_kb" -lt $((8 * 1024 * 1024)) ]; then
-            echo "::error::根分区 / 可用空间小于 8 GB，停止执行以防 Runner 日志写满。"
+          # 根分区至少保留 12 GB，供 Runner 日志、/home 和临时文件使用。
+          if [ "$root_available_kb" -lt $((12 * 1024 * 1024)) ]; then
+            echo "::error::根分区 / 可用空间小于 12 GB。请检查 root-reserve-mb 是否生效。"
             exit 1
           fi
 
       - name: Checkout code
         uses: actions/checkout@v5
 
-      # 此工作流当前没有 docker build，也可以删除该步骤。
-      # 保留它是为了兼容后续可能增加的 Buildx 构建。
       - name: Docker setup Buildx
         uses: docker/setup-buildx-action@v4
 
       - name: Pull and push images to Aliyun
         shell: bash
         run: |
-          set -eo pipefail
+          set -euo pipefail
 
-          # 使用 stdin 传入密码，避免 Docker 的 --password 警告。
+          # 使用 stdin 传入密码，避免 --password 安全警告。
           printf '%s' "$ALIYUN_REGISTRY_PASSWORD" |
             docker login "$ALIYUN_REGISTRY" \
               --username "$ALIYUN_REGISTRY_USER" \
               --password-stdin
 
+          # 作业结束时删除登录凭据。
+          trap 'docker logout "$ALIYUN_REGISTRY" >/dev/null 2>&1 || true' EXIT
+
           declare -A duplicate_images
           declare -A temp_map
 
+          trim_line() {
+            local value="$1"
+
+            # 清除行首空白。
+            value="${value#"${value%%[![:space:]]*}"}"
+
+            # 清除行尾空白，兼容 Windows CRLF 格式。
+            value="${value%"${value##*[![:space:]]}"}"
+
+            printf '%s' "$value"
+          }
+
+          get_namespace() {
+            local image_ref="$1"
+            local -a parts
+
+            IFS='/' read -r -a parts <<< "$image_ref"
+
+            # 规则与原工作流保持一致：
+            # kasmweb/nginx:1.25.3 -> kasmweb
+            # docker.io/nginx:1.25.3 -> docker.io
+            # registry.cn-hangzhou.aliyuncs.com/ns/nginx:1.25.3 -> ns
+            if [ "${#parts[@]}" -eq 3 ]; then
+              printf '%s' "${parts[1]}"
+            elif [ "${#parts[@]}" -eq 2 ]; then
+              printf '%s' "${parts[0]}"
+            else
+              printf ''
+            fi
+          }
+
           echo "=== Analyze duplicate image names ==="
 
-          # 第一轮：找出不同命名空间中重名的镜像。
-          while IFS= read -r line || [ -n "$line" ]; do
-            # 清除行首、行尾空白字符，兼容 CRLF 文件。
-            line="${line#"${line%%[![:space:]]*}"}"
-            line="${line%"${line##*[![:space:]]}"}"
+          # 第一轮：识别不同命名空间中同名的镜像。
+          while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            line="$(trim_line "$raw_line")"
 
-            # 跳过空行及注释。
+            # 跳过空行和注释行。
             [[ -z "$line" || "$line" == \#* ]] && continue
 
             read -r -a pull_args <<< "$line"
+
             image="${pull_args[${#pull_args[@]} - 1]}"
-
-            # 移除 digest，例如 nginx@sha256:xxx -> nginx。
             image_without_digest="${image%%@*}"
-
-            # 例如 kasmweb/nginx:1.25.3 -> nginx:1.25.3。
             image_name_tag="${image_without_digest##*/}"
-
-            # 例如 nginx:1.25.3 -> nginx。
             image_name="${image_name_tag%%:*}"
-
-            # 以下规则保持原流程逻辑：
-            # kasmweb/nginx -> kasmweb
-            # docker.io/nginx -> docker.io
-            # registry.cn-hangzhou.aliyuncs.com/ns/nginx -> ns
-            IFS='/' read -r -a image_parts <<< "$image_without_digest"
-            part_count="${#image_parts[@]}"
-
-            if [ "$part_count" -eq 3 ]; then
-              name_space="${image_parts[1]}"
-            elif [ "$part_count" -eq 2 ]; then
-              name_space="${image_parts[0]}"
-            else
-              name_space=""
-            fi
-
+            name_space="$(get_namespace "$image_without_digest")"
             name_space_key="${name_space}_"
 
             echo "image: $image_without_digest"
@@ -155,20 +170,25 @@ jobs:
 
           echo "=== Pull, tag, push, and clean images ==="
 
-          # 第二轮：逐个拉取、重命名、推送并清理。
-          while IFS= read -r line || [ -n "$line" ]; do
-            line="${line#"${line%%[![:space:]]*}"}"
-            line="${line%"${line##*[![:space:]]}"}"
+          # 第二轮：逐个拉取、打标、推送及清理。
+          while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            line="$(trim_line "$raw_line")"
 
+            # 跳过空行和注释行。
             [[ -z "$line" || "$line" == \#* ]] && continue
 
-            # 支持以下 images.txt 写法：
+            # 支持 images.txt 中以下格式：
+            #
             # nginx:1.27
             # --platform=linux/amd64 nginx:1.27
             # --platform linux/amd64 nginx:1.27
             read -r -a pull_args <<< "$line"
+
             image="${pull_args[${#pull_args[@]} - 1]}"
             image_without_digest="${image%%@*}"
+            image_name_tag="${image_without_digest##*/}"
+            image_name="${image_name_tag%%:*}"
+            name_space="$(get_namespace "$image_without_digest")"
 
             platform=""
             arg_count="${#pull_args[@]}"
@@ -182,6 +202,7 @@ jobs:
                   ;;
                 --platform)
                   next_index=$((i + 1))
+
                   if [ "$next_index" -lt "$arg_count" ]; then
                     platform="${pull_args[$next_index]}"
                   fi
@@ -195,32 +216,20 @@ jobs:
               platform_prefix=""
             fi
 
-            image_name_tag="${image_without_digest##*/}"
-            image_name="${image_name_tag%%:*}"
-
-            IFS='/' read -r -a image_parts <<< "$image_without_digest"
-            part_count="${#image_parts[@]}"
-
-            if [ "$part_count" -eq 3 ]; then
-              name_space="${image_parts[1]}"
-            elif [ "$part_count" -eq 2 ]; then
-              name_space="${image_parts[0]}"
-            else
-              name_space=""
-            fi
-
             name_space_prefix=""
+
+            # 如果不同命名空间有同名镜像，将命名空间加入目标名称。
             if [[ -n "${duplicate_images[$image_name]:-}" && -n "$name_space" ]]; then
               name_space_prefix="${name_space}_"
             fi
 
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/${platform_prefix}${name_space_prefix}${image_name_tag}"
 
-            echo "================================================================"
+            echo "=============================================================================="
             echo "Source image: $image"
             echo "Platform: ${platform:-default}"
             echo "Target image: $new_image"
-            echo "================================================================"
+            echo "=============================================================================="
 
             printf 'docker pull'
             printf ' %q' "${pull_args[@]}"
@@ -228,20 +237,23 @@ jobs:
 
             docker pull "${pull_args[@]}"
 
+            echo "docker tag $image $new_image"
             docker tag "$image" "$new_image"
+
+            echo "docker push $new_image"
             docker push "$new_image"
 
-            echo "=== Disk usage before image cleanup ==="
+            echo "=== Disk usage before cleanup ==="
             df -hT / /var/lib/docker
 
-            # 删除源标签和阿里云目标标签。
+            # 删除本轮处理的源镜像和目标镜像。
             docker image rm "$image" "$new_image" || true
 
-            # 删除没有标签引用的镜像层，避免多镜像任务持续占用空间。
+            # 清除不再被标签引用的镜像层及 BuildKit 缓存。
             docker image prune --force || true
             docker builder prune --force || true
 
-            echo "=== Disk usage after image cleanup ==="
+            echo "=== Disk usage after cleanup ==="
             df -hT / /var/lib/docker
             df -ih / /var/lib/docker
           done < images.txt
