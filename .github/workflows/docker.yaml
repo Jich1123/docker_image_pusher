@@ -30,20 +30,23 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
-          # Runner 日志位于 /home/runner，属于根分区。
-          # 必须留足空间，否则会出现 Worker_*.log: No space left on device。
+          # Runner 日志、/home/runner 等使用根分区。
           root-reserve-mb: '16384'
-          temp-reserve-mb: '1024'
+      
+          # /mnt 实际位于 /dev/root 时，保留约 14 GB，
+          # 防止 Action 再次占满根分区。
+          temp-reserve-mb: '14336'
+      
           swap-size-mb: '128'
-
+      
           remove-dotnet: 'true'
           remove-haskell: 'true'
           remove-android: 'true'
           remove-codeql: 'true'
           remove-docker-images: 'true'
-
-          # 将 Docker 镜像层存储到扩容后的 LVM 卷。
+      
           build-mount-path: '/var/lib/docker/'
+
 
       - name: Restart Docker
         shell: bash
